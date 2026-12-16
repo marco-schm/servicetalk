@@ -1,5 +1,5 @@
 /*
- * Copyright © 2020-2021 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2020-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -97,8 +97,9 @@ public final class ContentEncodingHttpRequesterFilter implements
                 addContentEncoding(request.headers(), encoder.encodingName(), false);
                 // After we encode the content length is unlikely to still be correct, remove it!
                 request.headers().remove(CONTENT_LENGTH);
-                encodedRequest = request.transformPayloadBody(pub -> encoder.streamingEncoder().serialize(pub,
-                        delegate.executionContext().bufferAllocator()));
+                StreamingHttpPayloadHolder.RequestEncoder encode = pub -> encoder.streamingEncoder().serialize(pub,
+                        delegate.executionContext().bufferAllocator());
+                encodedRequest = request.transformPayloadBody(encode);
             } else {
                 encodedRequest = request;
             }

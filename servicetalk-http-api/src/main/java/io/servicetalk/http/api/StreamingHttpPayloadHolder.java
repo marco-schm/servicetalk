@@ -30,6 +30,8 @@ import io.servicetalk.http.api.HttpDataSourceTransformations.ObjectBridgeFlowCon
 import io.servicetalk.http.api.HttpDataSourceTransformations.PayloadAndTrailers;
 
 import java.util.Objects;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.UnaryOperator;
@@ -128,7 +130,83 @@ final class StreamingHttpPayloadHolder implements PayloadInfo {
         transformPayloadBody(bufPub -> serializer.serialize(headers, transformer.apply(bufPub), allocator));
     }
 
+    static void transformResponse(StreamingHttpResponse response, HttpHeaders headers,
+                                  Consumer<StreamingHttpPayloadHolder> transform) {
+        if (response instanceof DefaultStreamingHttpResponse) {
+            transform.accept(((DefaultStreamingHttpResponse) response).payloadHolder());
+            return;
+        }
+
+        // A wrapper may cache the body and refresh it only when its public transformation returns.
+        DelegatedTransform delegated = new DelegatedTransform(holder -> {
+            Publisher<Object> body;
+            try {
+                body = response.messageBody();
+            } catch (UnsupportedOperationException unsupported) {
+                return;
+            }
+            if (holder.headers == headers && holder.messageBody() == body) {
+                transform.accept(holder);
+            }
+        });
+        try {
+            response.transformPayloadBody(delegated);
+        } catch (UnsupportedOperationException unsupported) {
+            if (delegated.transform == null) {
+                throw unsupported;
+            }
+        } finally {
+            delegated.clear();
+        }
+    }
+
+    private static final class DelegatedTransform implements UnaryOperator<Publisher<Buffer>> {
+        @Nullable
+        private Thread owner = Thread.currentThread();
+        @Nullable
+        private Consumer<StreamingHttpPayloadHolder> transform;
+
+        DelegatedTransform(Consumer<StreamingHttpPayloadHolder> transform) {
+            this.transform = transform;
+        }
+
+        void accept(StreamingHttpPayloadHolder holder) {
+            if (Thread.currentThread() == owner) {
+                Consumer<StreamingHttpPayloadHolder> action = requireNonNull(transform);
+                clear();
+                action.accept(holder);
+            }
+        }
+
+        void clear() {
+            owner = null;
+            transform = null;
+        }
+
+        @Override
+        public Publisher<Buffer> apply(Publisher<Buffer> body) {
+            // The payload operator alone cannot guarantee that the encoder's footer precedes trailers.
+            return body;
+        }
+    }
+
+    @FunctionalInterface
+    interface RequestEncoder extends UnaryOperator<Publisher<Buffer>> {
+    }
+
     void transformPayloadBody(UnaryOperator<Publisher<Buffer>> transformer) {
+        if (transformer instanceof DelegatedTransform) {
+            ((DelegatedTransform) transformer).accept(this);
+        } else if (transformer instanceof RequestEncoder) {
+            transformPayloadAndTrailers(transformer, (trailers, factory) -> trailers);
+        } else {
+            transformPayloadAndTrailers(transformer, null);
+        }
+    }
+
+    void transformPayloadAndTrailers(
+            UnaryOperator<Publisher<Buffer>> transformer,
+            @Nullable BiFunction<HttpHeaders, HttpHeadersFactory, HttpHeaders> orderedTrailersTransformer) {
         if (payloadInfo.mayHaveTrailers()) {
             assert messageBody != null;
             payloadInfo.setEmpty(false);    // transformer may add payload content
@@ -137,8 +215,15 @@ final class StreamingHttpPayloadHolder implements PayloadInfo {
             // are sent or checked before the body is subscribed.
             messageBody = eagerForFirstSubscribe(() -> {
                 final Processor<HttpHeaders, HttpHeaders> trailersProcessor = newSingleProcessor();
-                return merge(transformer.apply(oldMessageBody.liftSync(
-                        new PreserveTrailersBufferOperator(trailersProcessor))), fromSource(trailersProcessor));
+                Publisher<Buffer> payload = transformer.apply(oldMessageBody.liftSync(
+                        new PreserveTrailersBufferOperator(trailersProcessor)));
+                Single<HttpHeaders> trailers = fromSource(trailersProcessor);
+                if (orderedTrailersTransformer == null) {
+                    return merge(payload, trailers);
+                }
+                // An encoder may emit a footer on completion, after the source supplied trailers.
+                return payload.cast(Object.class).concat(trailers.flatMapPublisher(t ->
+                        t == null ? empty() : from(orderedTrailersTransformer.apply(t, headersFactory))));
             });
         } else {
             final Publisher<Buffer> transformedPayloadBody = transformer.apply(payloadBody());
@@ -410,7 +495,7 @@ final class StreamingHttpPayloadHolder implements PayloadInfo {
             public void onComplete() {
                 try {
                     if (trailers == null) {
-                        // We didn't find any trailers, terminate with null which will be filtered above in merge(..).
+                        // A null result tells the downstream operator that the source had no trailers.
                         trailersProcessor.onSuccess(null);
                     }
                 } finally {

@@ -1,5 +1,5 @@
 /*
- * Copyright © 2020-2021 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2020-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,25 +21,31 @@ import io.servicetalk.encoding.api.BufferDecoder;
 import io.servicetalk.encoding.api.BufferDecoderGroup;
 import io.servicetalk.encoding.api.BufferEncoder;
 import io.servicetalk.encoding.api.EmptyBufferDecoderGroup;
+import io.servicetalk.encoding.api.internal.InitializableBufferEncoder;
 
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
 import static io.servicetalk.buffer.api.CharSequences.regionMatches;
 import static io.servicetalk.concurrent.api.Single.succeeded;
 import static io.servicetalk.encoding.api.Identity.identityEncoder;
-import static io.servicetalk.encoding.api.internal.HeaderUtils.negotiateAcceptedEncodingRaw;
-import static io.servicetalk.http.api.HeaderUtils.addContentEncoding;
+import static io.servicetalk.http.api.HeaderUtils.containsCommaSeparatedValueIgnoreCase;
 import static io.servicetalk.http.api.HttpHeaderNames.ACCEPT_ENCODING;
 import static io.servicetalk.http.api.HttpHeaderNames.CONTENT_ENCODING;
 import static io.servicetalk.http.api.HttpHeaderNames.CONTENT_LENGTH;
+import static io.servicetalk.http.api.HttpHeaderNames.ETAG;
+import static io.servicetalk.http.api.HttpHeaderNames.TRAILER;
+import static io.servicetalk.http.api.HttpHeaderNames.VARY;
 import static io.servicetalk.http.api.HttpRequestMethod.CONNECT;
 import static io.servicetalk.http.api.HttpRequestMethod.HEAD;
 import static io.servicetalk.http.api.HttpResponseStatus.NOT_MODIFIED;
 import static io.servicetalk.http.api.HttpResponseStatus.NO_CONTENT;
+import static io.servicetalk.http.api.HttpResponseStatus.PARTIAL_CONTENT;
+import static io.servicetalk.http.api.HttpResponseStatus.RESET_CONTENT;
 import static io.servicetalk.http.api.HttpResponseStatus.StatusClass.INFORMATIONAL_1XX;
 import static io.servicetalk.http.api.HttpResponseStatus.StatusClass.SUCCESSFUL_2XX;
 import static java.util.Objects.requireNonNull;
@@ -50,10 +56,37 @@ import static java.util.Objects.requireNonNull;
  * <a href="https://tools.ietf.org/html/rfc7231#section-3.1.2.2">Content-Encoding</a>.
  *
  * <p>
- * Append this filter before others that are expected to see compressed content for this request/response, and after
- * other filters that expect to see/manipulate the original payload.
+ * Response negotiation honors explicit preferences for {@code identity} even when the list of compressors
+ * omits it. An explicit exclusion takes precedence over a wildcard or a repeated positive weight.
+ * If no encoding matches, the filter passes the response through without adding a content coding.
+ * <p>
+ * The filter skips partial responses and responses with a {@code Content-Encoding} or a strong ETag
+ * header. Use a weak ETag if the same validator can describe compressed and uncompressed variants.
+ * A strong ETag received in trailers after compression starts is weakened for the compressed response.
+ * The filter cannot infer this when HEAD or 304 supplies the ETag in a header. To keep validators
+ * consistent, send the strong ETag in a header on all three responses or use the same weak ETag throughout.
+ * <p>
+ * The filter preserves responses with a {@code Content-Digest} or {@code Repr-Digest} header or a
+ * {@code Trailer} field announcing either digest. Once compression starts, the filter discards unannounced
+ * digest trailers because they describe the original bytes. To send a digest of a compressed response,
+ * compute it after compression.
+ * <p>
+ * To keep compressed data ahead of trailers, the filter needs access to a standard ServiceTalk response.
+ * Wrappers must expose its headers and message body unchanged and synchronously delegate
+ * {@link StreamingHttpResponse#transformPayloadBody(java.util.function.UnaryOperator)} with the original
+ * operator. The filter skips compression for other implementations. Read-only headers may also prevent
+ * adding {@code Vary}.
+ * When compression is skipped, the filter passes the response through even if the request
+ * specifies {@code identity;q=0}. Services that require strict negotiation must handle an unacceptable
+ * response before returning it.
+ * <p>
+ * Append filters that need to see compressed requests or responses before this filter. Append filters
+ * that need to see the uncompressed payload after it.
  */
 public final class ContentEncodingHttpServiceFilter implements StreamingHttpServiceFilterFactory {
+    private static final CharSequence CONTENT_DIGEST = CharSequences.newAsciiString("content-digest");
+    private static final CharSequence REPR_DIGEST = CharSequences.newAsciiString("repr-digest");
+
     private final BufferDecoderGroup decompressors;
     private final List<BufferEncoder> compressors;
 
@@ -83,6 +116,11 @@ public final class ContentEncodingHttpServiceFilter implements StreamingHttpServ
 
     @Override
     public StreamingHttpServiceFilter create(final StreamingHttpService service) {
+        for (BufferEncoder encoder : compressors) {
+            if (encoder instanceof InitializableBufferEncoder) {
+                ((InitializableBufferEncoder) encoder).initialize();
+            }
+        }
         return new StreamingHttpServiceFilter(service) {
             @Override
             public Single<StreamingHttpResponse> handle(final HttpServiceContext ctx,
@@ -109,23 +147,60 @@ public final class ContentEncodingHttpServiceFilter implements StreamingHttpServ
                     }
 
                     return delegate().handle(ctx, requestDecompressed, responseFactory).map(response -> {
-                        final CharSequence reqAcceptEncoding;
-                        if (isPassThrough(request.method(), response) ||
-                                (reqAcceptEncoding = request.headers().get(ACCEPT_ENCODING)) == null) {
+                        if (!canVary(request.method(), response.status().code())) {
                             return response;
                         }
 
-                        BufferEncoder encoder = negotiateAcceptedEncodingRaw(reqAcceptEncoding, compressors,
-                                BufferEncoder::encodingName);
-                        if (encoder == null || identityEncoder().equals(encoder)) {
+                        // A cache must distinguish negotiated responses even when this request gets identity.
+                        HttpHeaders headers = response.headers();
+                        if (headers == EmptyHttpHeaders.INSTANCE) {
+                            return response;
+                        }
+                        if (!containsCommaSeparatedValueIgnoreCase(headers, VARY, ACCEPT_ENCODING) &&
+                                !containsCommaSeparatedValueIgnoreCase(headers, VARY, "*")) {
+                            try {
+                                headers.add(VARY, ACCEPT_ENCODING);
+                            } catch (UnsupportedOperationException readOnly) {
+                                return response;
+                            }
+                        }
+                        // HEAD and 304 may omit digests that prevent compression of the corresponding GET.
+                        // Preserve strong ETag headers consistently across all three responses.
+                        if (response.status().code() == PARTIAL_CONTENT.code() ||
+                                headers.contains(CONTENT_ENCODING) || strongETag(headers) != null) {
+                            return response;
+                        }
+                        CharSequence accept = acceptEncoding(request.headers());
+                        if (accept == null) {
+                            return response;
+                        }
+                        BufferEncoder encoder = AcceptEncoding.negotiate(accept, compressors);
+                        if (encoder == null || identityEncoder().equals(encoder) || hasDigest(headers)) {
                             return response;
                         }
 
-                        addContentEncoding(response.headers(), encoder.encodingName(), true);
-                        // After we encode the content length is unlikely to still be correct, remove it!
-                        response.headers().remove(CONTENT_LENGTH);
-                        return response.transformPayloadBody(bufPub ->
-                                encoder.streamingEncoder().serialize(bufPub, ctx.executionContext().bufferAllocator()));
+                        // HEAD and 304 describe the selected representation without sending its payload.
+                        boolean metadataOnly = HEAD.equals(request.method()) ||
+                                response.status().code() == NOT_MODIFIED.code();
+                        CharSequence coding = metadataOnly ? null :
+                                AcceptEncoding.responseCoding(accept, encoder.encodingName());
+                        StreamingHttpPayloadHolder.transformResponse(response, headers, holder -> {
+                            try {
+                                headers.remove(CONTENT_LENGTH);
+                                if (coding == null) {
+                                    return;
+                                }
+                                headers.add(CONTENT_ENCODING, coding);
+                            } catch (UnsupportedOperationException readOnly) {
+                                // A read-only response may already have the required Vary field.
+                                return;
+                            }
+                            holder.transformPayloadAndTrailers(
+                                    bufPub -> encoder.streamingEncoder().serialize(bufPub,
+                                            ctx.executionContext().bufferAllocator()),
+                                    ContentEncodingHttpServiceFilter::trailersForCompressedResponse);
+                        });
+                        return response;
                     }).shareContextOnSubscribe();
                 });
             }
@@ -138,26 +213,88 @@ public final class ContentEncodingHttpServiceFilter implements StreamingHttpServ
         return HttpExecutionStrategies.offloadNone();
     }
 
-    private static boolean isPassThrough(final HttpRequestMethod method, final StreamingHttpResponse response) {
-        // see. https://tools.ietf.org/html/rfc7230#section-3.3.3
-        // The length of a message body is determined by one of the following
-        //         (in order of precedence):
-        //
-        // 1.  Any response to a HEAD request and any response with a 1xx
-        //         (Informational), 204 (No Content), or 304 (Not Modified) status
-        // code is always terminated by the first empty line after the
-        // header fields, regardless of the header fields present in the
-        // message, and thus cannot contain a message body.
-        //
-        // 2.  Any 2xx (Successful) response to a CONNECT request implies that
-        // the connection will become a tunnel immediately after the empty
-        // line that concludes the header fields.  A client MUST ignore any
-        // Content-Length or Transfer-Encoding header fields received in
-        // such a message.
-        // ...
-        final int code = response.status().code();
-        return INFORMATIONAL_1XX.contains(code) || code == NO_CONTENT.code() || code == NOT_MODIFIED.code() ||
-                (method == HEAD || (method == CONNECT && SUCCESSFUL_2XX.contains(code)));
+    @Nullable
+    private static CharSequence acceptEncoding(HttpHeaders headers) {
+        Iterator<? extends CharSequence> values = headers.valuesIterator(ACCEPT_ENCODING);
+        if (!values.hasNext()) {
+            return null;
+        }
+        CharSequence first = values.next();
+        if (!values.hasNext()) {
+            return first;
+        }
+        // A later field line may exclude a coding otherwise matched by an earlier wildcard.
+        StringBuilder all = new StringBuilder(first);
+        do {
+            all.append(',').append(values.next());
+        } while (values.hasNext());
+        return all;
+    }
+
+    private static HttpHeaders trailersForCompressedResponse(HttpHeaders trailers, HttpHeadersFactory factory) {
+        if (!trailers.contains(ETAG) && !trailers.contains(CONTENT_DIGEST) && !trailers.contains(REPR_DIGEST)) {
+            return trailers;
+        }
+        // The service may reuse the original trailers for an uncompressed response.
+        HttpHeaders encoded = factory.newTrailers();
+        for (Map.Entry<CharSequence, CharSequence> field : trailers) {
+            if (!isDigest(field.getKey())) {
+                encoded.add(field.getKey(), field.getValue());
+            }
+        }
+        CharSequence tag = strongETag(encoded);
+        if (tag != null) {
+            // An opaque tag can contain non-ASCII bytes that an ASCII buffer's toString() cannot decode.
+            encoded.set(ETAG, new StringBuilder(tag.length() + 2).append("W/").append(tag).toString());
+        }
+        return encoded;
+    }
+
+    private static boolean hasDigest(HttpHeaders headers) {
+        if (headers.contains(CONTENT_DIGEST) || headers.contains(REPR_DIGEST)) {
+            return true;
+        }
+        Iterator<? extends CharSequence> values = headers.valuesIterator(TRAILER);
+        while (values.hasNext()) {
+            for (String token : values.next().toString().split(",")) {
+                if (isDigest(token.trim())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isDigest(CharSequence name) {
+        return CharSequences.contentEqualsIgnoreCase(name, CONTENT_DIGEST) ||
+                CharSequences.contentEqualsIgnoreCase(name, REPR_DIGEST);
+    }
+
+    @Nullable
+    private static CharSequence strongETag(HttpHeaders headers) {
+        CharSequence tag = headers.get(ETAG);
+        if (tag == null) {
+            return null;
+        }
+        int start = 0;
+        int end = tag.length();
+        while (start < end && (tag.charAt(start) == ' ' || tag.charAt(start) == '\t')) {
+            ++start;
+        }
+        while (end > start && (tag.charAt(end - 1) == ' ' || tag.charAt(end - 1) == '\t')) {
+            --end;
+        }
+        if (end - start < 2 || tag.charAt(start) != '"' || tag.charAt(end - 1) != '"') {
+            return null;
+        }
+        // AsciiBuffer.subSequence decodes the bytes and can reject a valid opaque tag.
+        return start == 0 && end == tag.length() ? tag : new StringBuilder(end - start).append(tag, start, end);
+    }
+
+    private boolean canVary(HttpRequestMethod method, int status) {
+        return !compressors.isEmpty() && (compressors.size() != 1 || compressors.get(0) != identityEncoder()) &&
+                !INFORMATIONAL_1XX.contains(status) && status != NO_CONTENT.code() && status != RESET_CONTENT.code() &&
+                !(CONNECT.equals(method) && SUCCESSFUL_2XX.contains(status));
     }
 
     @Nullable

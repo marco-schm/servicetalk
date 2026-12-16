@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2021-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -41,6 +41,7 @@ import static io.servicetalk.buffer.netty.BufferUtils.newBufferFrom;
 import static io.servicetalk.concurrent.api.Single.succeeded;
 import static io.servicetalk.encoding.netty.NettyCompressionSerializer.cleanup;
 import static io.servicetalk.encoding.netty.NettyCompressionSerializer.preparePendingData;
+import static io.servicetalk.encoding.netty.NettyCompressionSerializer.releaseOnError;
 import static io.servicetalk.encoding.netty.NettyCompressionSerializer.safeCleanup;
 import static io.servicetalk.encoding.netty.NettyCompressionSerializer.writeAndUpdateIndex;
 import static java.util.Objects.requireNonNull;
@@ -162,7 +163,8 @@ final class NettyCompressionStreamingSerializer implements StreamingSerializerDe
 
                     @Override
                     public void onError(Throwable t) {
-                        safeCleanup(channel);
+                        // Closing an interrupted stream can still produce a footer.
+                        releaseOnError(channel);
                         subscriber.onError(t);
                     }
 

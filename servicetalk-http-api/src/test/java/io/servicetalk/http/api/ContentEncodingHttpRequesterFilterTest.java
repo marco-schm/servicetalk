@@ -1,5 +1,5 @@
 /*
- * Copyright © 2022 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2022-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,6 +18,8 @@ package io.servicetalk.http.api;
 import io.servicetalk.buffer.api.Buffer;
 import io.servicetalk.concurrent.api.Publisher;
 import io.servicetalk.concurrent.api.Single;
+import io.servicetalk.concurrent.api.TestPublisher;
+import io.servicetalk.concurrent.test.internal.TestPublisherSubscriber;
 import io.servicetalk.encoding.api.BufferDecoderGroupBuilder;
 
 import org.junit.jupiter.params.ParameterizedTest;
@@ -26,10 +28,12 @@ import org.junit.jupiter.params.provider.MethodSource;
 import static io.servicetalk.buffer.netty.BufferAllocators.DEFAULT_ALLOCATOR;
 import static io.servicetalk.concurrent.api.Publisher.from;
 import static io.servicetalk.concurrent.api.Single.failed;
+import static io.servicetalk.concurrent.api.SourceAdapters.toSource;
 import static io.servicetalk.encoding.api.Identity.identityEncoder;
 import static io.servicetalk.encoding.netty.NettyBufferEncoders.gzipDefault;
 import static io.servicetalk.http.api.HttpHeaderNames.CONTENT_ENCODING;
 import static io.servicetalk.http.api.HttpHeaderNames.CONTENT_LENGTH;
+import static java.nio.charset.StandardCharsets.US_ASCII;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -65,6 +69,35 @@ class ContentEncodingHttpRequesterFilterTest extends AbstractHttpRequesterFilter
         request.contentEncoding(gzipDefault());
         StreamingHttpResponse response = filter.request(request).toFuture().get();
         assertContentLength(response.headers(), response.payloadBody());
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] {0}-{1}")
+    @MethodSource("requesterTypes")
+    void requestFooterPrecedesLateTrailers(RequesterType type, SecurityType security) throws Exception {
+        setUp(security);
+        TestPublisherSubscriber<Object> subscriber = new TestPublisherSubscriber<>();
+        StreamingHttpRequester filter = createFilter(type, (factory, request) -> {
+            toSource(request.messageBody()).subscribe(subscriber);
+            return Single.succeeded(factory.ok());
+        }, new ContentEncodingHttpRequesterFilter(new BufferDecoderGroupBuilder().add(gzipDefault()).build()));
+        TestPublisher<Buffer> source = new TestPublisher<>();
+        StreamingHttpRequest request = filter.post("/").contentEncoding(gzipDefault()).payloadBody(source)
+                .transform(new StatelessTrailersTransformer<Buffer>() {
+                    @Override
+                    protected HttpHeaders payloadComplete(HttpHeaders trailers) {
+                        return trailers.add("result", "ok");
+                    }
+                });
+        filter.request(request).toFuture().get();
+        subscriber.awaitSubscription().request(3);
+        source.onNext(DEFAULT_ALLOCATOR.fromAscii("abc"));
+        Buffer compressed = DEFAULT_ALLOCATOR.newBuffer().writeBytes((Buffer) subscriber.takeOnNext());
+        source.onComplete();
+        compressed.writeBytes((Buffer) subscriber.takeOnNext());
+        assertThat(((HttpHeaders) subscriber.takeOnNext()).get("result").toString(), equalTo("ok"));
+        subscriber.awaitOnComplete();
+        assertThat(gzipDefault().decoder().deserialize(compressed, DEFAULT_ALLOCATOR).toString(US_ASCII),
+                equalTo("abc"));
     }
 
     static void assertContentLength(HttpHeaders headers, Publisher<Buffer> publisher) throws Exception {
