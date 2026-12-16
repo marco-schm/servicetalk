@@ -1,5 +1,5 @@
 /*
- * Copyright © 2020-2021 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2020-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -15,14 +15,17 @@
  */
 package io.servicetalk.http.netty;
 
+import io.servicetalk.buffer.api.Buffer;
 import io.servicetalk.concurrent.api.Publisher;
 import io.servicetalk.concurrent.api.Single;
+import io.servicetalk.encoding.api.BufferDecoderGroupBuilder;
 import io.servicetalk.encoding.api.BufferEncoder;
 import io.servicetalk.http.api.BlockingHttpClient;
 import io.servicetalk.http.api.ContentEncodingHttpRequesterFilter;
 import io.servicetalk.http.api.ContentEncodingHttpServiceFilter;
 import io.servicetalk.http.api.HttpResponse;
 import io.servicetalk.http.api.HttpServiceContext;
+import io.servicetalk.http.api.StreamingHttpClient;
 import io.servicetalk.http.api.StreamingHttpClientFilter;
 import io.servicetalk.http.api.StreamingHttpRequest;
 import io.servicetalk.http.api.StreamingHttpRequester;
@@ -31,11 +34,14 @@ import io.servicetalk.http.api.StreamingHttpResponseFactory;
 import io.servicetalk.http.api.StreamingHttpServiceFilter;
 import io.servicetalk.transport.api.ServerContext;
 
+import org.junit.jupiter.api.Test;
+
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
 
 import static io.servicetalk.buffer.api.CharSequences.contentEqualsIgnoreCase;
 import static io.servicetalk.encoding.api.Identity.identityEncoder;
+import static io.servicetalk.encoding.netty.NettyBufferEncoders.gzipDefault;
 import static io.servicetalk.http.api.HttpHeaderNames.ACCEPT_ENCODING;
 import static io.servicetalk.http.api.HttpHeaderNames.CONTENT_ENCODING;
 import static io.servicetalk.http.api.HttpHeaderNames.VARY;
@@ -43,6 +49,8 @@ import static io.servicetalk.http.api.HttpResponseStatus.OK;
 import static io.servicetalk.http.api.HttpResponseStatus.UNSUPPORTED_MEDIA_TYPE;
 import static io.servicetalk.http.api.HttpSerializers.appSerializerUtf8FixLen;
 import static io.servicetalk.http.api.HttpSerializers.textSerializerUtf8;
+import static io.servicetalk.http.netty.HttpProtocol.HTTP_1;
+import static io.servicetalk.http.netty.HttpProtocol.HTTP_2;
 import static io.servicetalk.transport.netty.internal.AddressUtils.localAddress;
 import static io.servicetalk.transport.netty.internal.AddressUtils.serverHostAndPort;
 import static org.hamcrest.MatcherAssert.assertThat;
@@ -52,6 +60,28 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 class ServiceTalkContentEncodingTest extends BaseContentEncodingTest {
+    @Test
+    void emptyEncodedRequestWritesFrame() throws Exception {
+        for (HttpProtocol protocol : new HttpProtocol[]{HTTP_1, HTTP_2}) {
+            try (ServerContext server = HttpServers.forAddress(localAddress(0)).protocols(protocol.config)
+                    .listenStreamingAndAwait((ctx, request, factory) -> request.toRequest().map(aggregated -> {
+                        Buffer compressed = aggregated.payloadBody();
+                        assertThat(gzipDefault().decoder().deserialize(compressed,
+                                ctx.executionContext().bufferAllocator()).readableBytes(), is(0));
+                        return factory.ok().addHeader("encoded", "yes");
+                    }));
+                 StreamingHttpClient client = HttpClients.forSingleAddress(serverHostAndPort(server))
+                         .protocols(protocol.config)
+                         .appendClientFilter(new ContentEncodingHttpRequesterFilter(
+                                 new BufferDecoderGroupBuilder().add(gzipDefault()).build())).buildStreaming()) {
+                HttpResponse response = client.request(client.post("/").contentEncoding(gzipDefault()))
+                        .flatMap(StreamingHttpResponse::toResponse).toFuture().get();
+                assertThat(response.status(), is(OK));
+                assertThat(response.headers().get("encoded").toString(), is("yes"));
+            }
+        }
+    }
+
     @Override
     protected void runTest(
             final HttpProtocol protocol, final Encoder clientEncoding, final Decoders clientDecoder,

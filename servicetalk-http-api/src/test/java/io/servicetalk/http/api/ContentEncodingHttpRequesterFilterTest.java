@@ -22,8 +22,14 @@ import io.servicetalk.concurrent.api.TestPublisher;
 import io.servicetalk.concurrent.test.internal.TestPublisherSubscriber;
 import io.servicetalk.encoding.api.BufferDecoderGroupBuilder;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.UnaryOperator;
 
 import static io.servicetalk.buffer.netty.BufferAllocators.DEFAULT_ALLOCATOR;
 import static io.servicetalk.concurrent.api.Publisher.from;
@@ -98,6 +104,164 @@ class ContentEncodingHttpRequesterFilterTest extends AbstractHttpRequesterFilter
         subscriber.awaitOnComplete();
         assertThat(gzipDefault().decoder().deserialize(compressed, DEFAULT_ALLOCATOR).toString(US_ASCII),
                 equalTo("abc"));
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] {0}-{1}")
+    @MethodSource("requesterTypes")
+    void requestFooterPrecedesLateTrailersThroughWrapper(RequesterType type, SecurityType security) throws Exception {
+        setUp(security);
+        TestPublisherSubscriber<Object> subscriber = new TestPublisherSubscriber<>();
+        StreamingHttpRequester filter = createFilter(type, (factory, request) -> {
+            toSource(request.messageBody()).subscribe(subscriber);
+            return Single.succeeded(factory.ok());
+        }, new ContentEncodingHttpRequesterFilter(new BufferDecoderGroupBuilder().add(gzipDefault()).build()));
+        TestPublisher<Buffer> source = new TestPublisher<>();
+        StreamingHttpRequest request = filter.post("/").contentEncoding(gzipDefault()).payloadBody(source)
+                .transform(new StatelessTrailersTransformer<Buffer>() {
+                    @Override
+                    protected HttpHeaders payloadComplete(HttpHeaders trailers) {
+                        return trailers.add("result", "ok");
+                    }
+                });
+        filter.request(wrapTransformers(request)).toFuture().get();
+        subscriber.awaitSubscription().request(3);
+        source.onNext(DEFAULT_ALLOCATOR.fromAscii("abc"));
+        Buffer compressed = DEFAULT_ALLOCATOR.newBuffer().writeBytes((Buffer) subscriber.takeOnNext());
+        source.onComplete();
+        compressed.writeBytes((Buffer) subscriber.takeOnNext());
+        assertThat(((HttpHeaders) subscriber.takeOnNext()).get("result").toString(), equalTo("ok"));
+        subscriber.awaitOnComplete();
+        assertThat(gzipDefault().decoder().deserialize(compressed, DEFAULT_ALLOCATOR).toString(US_ASCII),
+                equalTo("abc"));
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] {0}-{1}")
+    @MethodSource("requesterTypes")
+    void emptyRequestBodyEncodedThroughWrapper(RequesterType type, SecurityType security) throws Exception {
+        setUp(security);
+        TestPublisherSubscriber<Object> subscriber = new TestPublisherSubscriber<>();
+        StreamingHttpRequester filter = createFilter(type, (factory, request) -> {
+            toSource(request.messageBody()).subscribe(subscriber);
+            return Single.succeeded(factory.ok());
+        }, new ContentEncodingHttpRequesterFilter(new BufferDecoderGroupBuilder().add(gzipDefault()).build()));
+        StreamingHttpRequest request = filter.post("/").contentEncoding(gzipDefault());
+        filter.request(wrapTransformers(request)).toFuture().get();
+        subscriber.awaitSubscription().request(1);
+        Buffer compressed = (Buffer) subscriber.takeOnNext();
+        subscriber.awaitOnComplete();
+        assertThat(gzipDefault().decoder().deserialize(compressed, DEFAULT_ALLOCATOR).readableBytes(), equalTo(0));
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] {0}-{1}")
+    @MethodSource("requesterTypes")
+    void emptyRequestBodyEncodedWithoutWrapper(RequesterType type, SecurityType security) throws Exception {
+        setUp(security);
+        TestPublisherSubscriber<Object> subscriber = new TestPublisherSubscriber<>();
+        StreamingHttpRequester filter = createFilter(type, (factory, request) -> {
+            toSource(request.messageBody()).subscribe(subscriber);
+            return Single.succeeded(factory.ok());
+        }, new ContentEncodingHttpRequesterFilter(new BufferDecoderGroupBuilder().add(gzipDefault()).build()));
+        StreamingHttpRequest request = filter.post("/").contentEncoding(gzipDefault());
+        filter.request(request).toFuture().get();
+        assertThat(((PayloadInfo) request).isEmpty(), equalTo(false));
+        subscriber.awaitSubscription().request(1);
+        Buffer compressed = (Buffer) subscriber.takeOnNext();
+        subscriber.awaitOnComplete();
+        assertThat(gzipDefault().decoder().deserialize(compressed, DEFAULT_ALLOCATOR).readableBytes(), equalTo(0));
+    }
+
+    @Test
+    void requestEncodingRespectsMessageBodyContract() throws Exception {
+        requestThroughShapePreservingAdapter(true);
+    }
+
+    @Test
+    void identityRequestRespectsMessageBodyContract() throws Exception {
+        requestThroughShapePreservingAdapter(false);
+    }
+
+    private void requestThroughShapePreservingAdapter(boolean encode) throws Exception {
+        setUp(SecurityType.Insecure);
+        StreamingHttpRequester filter = createFilter(RequesterType.Client, (factory, request) -> {
+            try {
+                Buffer bytes = request.payloadBody().collect(DEFAULT_ALLOCATOR::newBuffer,
+                        Buffer::writeBytes).toFuture().get();
+                String value = encode ? gzipDefault().decoder().deserialize(bytes, DEFAULT_ALLOCATOR).toString(US_ASCII)
+                        : bytes.toString(US_ASCII);
+                assertThat(value, equalTo("abc"));
+                return Single.succeeded(factory.ok());
+            } catch (Exception e) {
+                return failed(e);
+            }
+        }, new ContentEncodingHttpRequesterFilter(new BufferDecoderGroupBuilder().add(gzipDefault()).build()));
+        StreamingHttpRequest request = filter.post("/").payloadBody(from(DEFAULT_ALLOCATOR.fromAscii("abc")));
+        if (encode) {
+            request.contentEncoding(gzipDefault());
+        }
+        AtomicInteger messageBodyTransformations = new AtomicInteger();
+        StreamingHttpRequest adapted = shapePreservingAdapter(request, messageBodyTransformations);
+        if (!encode) {
+            adapted.transformMessageBody(body -> body.beforeOnNext(item -> { }));
+        }
+        filter.request(adapted).toFuture().get();
+        assertThat(messageBodyTransformations.get(), equalTo(encode ? 0 : 1));
+    }
+
+    private static StreamingHttpRequest shapePreservingAdapter(StreamingHttpRequest delegate,
+                                                              AtomicInteger transformations) {
+        return (StreamingHttpRequest) Proxy.newProxyInstance(StreamingHttpRequest.class.getClassLoader(),
+                new Class<?>[]{StreamingHttpRequest.class}, (proxy, method, args) -> {
+                    if ("transformMessageBody".equals(method.getName())) {
+                        transformations.incrementAndGet();
+                        @SuppressWarnings("unchecked")
+                        UnaryOperator<Publisher<?>> transform = (UnaryOperator<Publisher<?>>) args[0];
+                        args[0] = (UnaryOperator<Publisher<?>>) body -> {
+                            AtomicInteger sourceBytes = new AtomicInteger();
+                            AtomicInteger resultBytes = new AtomicInteger();
+                            Publisher<?> source = body.beforeOnNext(item -> {
+                                if (item instanceof Buffer) {
+                                    sourceBytes.addAndGet(((Buffer) item).readableBytes());
+                                }
+                            });
+                            return transform.apply(source).beforeOnNext(item -> {
+                                if (item instanceof Buffer) {
+                                    resultBytes.addAndGet(((Buffer) item).readableBytes());
+                                }
+                            }).beforeOnComplete(() -> {
+                                if (sourceBytes.get() != resultBytes.get()) {
+                                    throw new IllegalStateException("message body size changed: " + sourceBytes.get() +
+                                            " -> " + resultBytes.get());
+                                }
+                            });
+                        };
+                    }
+                    try {
+                        Object result = method.invoke(delegate, args);
+                        return result == delegate ? proxy : result;
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+    }
+
+    private static StreamingHttpRequest wrapTransformers(StreamingHttpRequest request) {
+        return (StreamingHttpRequest) Proxy.newProxyInstance(
+                StreamingHttpRequest.class.getClassLoader(), new Class<?>[]{StreamingHttpRequest.class},
+                (proxy, method, args) -> {
+                    if (("transformPayloadBody".equals(method.getName()) ||
+                            "transformMessageBody".equals(method.getName())) && args != null && args.length == 1 &&
+                            args[0] instanceof UnaryOperator) {
+                        @SuppressWarnings("unchecked")
+                        UnaryOperator<Publisher<?>> operator = (UnaryOperator<Publisher<?>>) args[0];
+                        args[0] = (UnaryOperator<Publisher<?>>) operator::apply;
+                    }
+                    try {
+                        Object result = method.invoke(request, args);
+                        return result == request ? proxy : result;
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
     }
 
     static void assertContentLength(HttpHeaders headers, Publisher<Buffer> publisher) throws Exception {

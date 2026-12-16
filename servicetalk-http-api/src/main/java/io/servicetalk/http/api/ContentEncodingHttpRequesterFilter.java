@@ -97,9 +97,8 @@ public final class ContentEncodingHttpRequesterFilter implements
                 addContentEncoding(request.headers(), encoder.encodingName(), false);
                 // After we encode the content length is unlikely to still be correct, remove it!
                 request.headers().remove(CONTENT_LENGTH);
-                StreamingHttpPayloadHolder.RequestEncoder encode = pub -> encoder.streamingEncoder().serialize(pub,
-                        delegate.executionContext().bufferAllocator());
-                encodedRequest = request.transformPayloadBody(encode);
+                encodedRequest = request.transformPayloadBody(pub -> StreamingHttpPayloadHolder.orderedEncodedPayload(
+                        encoder.streamingEncoder().serialize(pub, delegate.executionContext().bufferAllocator())));
             } else {
                 encodedRequest = request;
             }

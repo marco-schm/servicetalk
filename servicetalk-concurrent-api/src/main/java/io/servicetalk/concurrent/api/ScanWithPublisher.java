@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2021-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -128,7 +128,11 @@ final class ScanWithPublisher<T, R> extends AbstractNoHandleSubscribePublisher<R
                     // duplicate terminal signals are not allowed. otherwise we let upstream deliver the error.
                     if (demandUpdater.getAndSet(ScanWithSubscriber.this, INVALID_DEMAND) == TERMINAL_PENDING) {
                         demand = TERMINATED;
-                        newOffloadedSubscriber().onError(newExceptionForInvalidRequestN(n));
+                        try {
+                            newOffloadedSubscriber().onError(newExceptionForInvalidRequestN(n));
+                        } finally {
+                            onCancel();
+                        }
                     } else {
                         subscription.request(n);
                     }

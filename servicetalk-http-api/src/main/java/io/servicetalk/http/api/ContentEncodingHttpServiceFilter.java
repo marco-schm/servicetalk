@@ -58,7 +58,7 @@ import static java.util.Objects.requireNonNull;
  * <p>
  * Response negotiation honors explicit preferences for {@code identity} even when the list of compressors
  * omits it. An explicit exclusion takes precedence over a wildcard or a repeated positive weight.
- * If no encoding matches, the filter passes the response through without adding a content coding.
+ * If no encoding matches, the filter does not add a content coding.
  * <p>
  * The filter skips partial responses and responses with a {@code Content-Encoding} or a strong ETag
  * header. Use a weak ETag if the same validator can describe compressed and uncompressed variants.
@@ -71,14 +71,13 @@ import static java.util.Objects.requireNonNull;
  * digest trailers because they describe the original bytes. To send a digest of a compressed response,
  * compute it after compression.
  * <p>
- * To keep compressed data ahead of trailers, the filter needs access to a standard ServiceTalk response.
- * Wrappers must expose its headers and message body unchanged and synchronously delegate
- * {@link StreamingHttpResponse#transformPayloadBody(java.util.function.UnaryOperator)} with the original
- * operator. The filter skips compression for other implementations. Read-only headers may also prevent
- * adding {@code Vary}.
- * When compression is skipped, the filter passes the response through even if the request
- * specifies {@code identity;q=0}. Services that require strict negotiation must handle an unacceptable
- * response before returning it.
+ * To keep compressed data ahead of trailers, the filter transforms standard ServiceTalk responses and wrappers
+ * that synchronously delegate payload transformation and expose the same headers and message body. The filter does
+ * not compress other response implementations because the public transformation methods cannot reliably preserve
+ * their trailer shape while reordering encoded data.
+ * Read-only headers may prevent adding {@code Vary}.
+ * When compression is skipped, the filter does not enforce {@code identity;q=0}. Services that require strict
+ * negotiation must handle an unacceptable response before returning it.
  * <p>
  * Append filters that need to see compressed requests or responses before this filter. Append filters
  * that need to see the uncompressed payload after it.
@@ -179,7 +178,8 @@ public final class ContentEncodingHttpServiceFilter implements StreamingHttpServ
                             return response;
                         }
 
-                        // HEAD and 304 describe the selected representation without sending its payload.
+                        // HEAD and 304 have no payload to encode; discard a length that may describe a different
+                        // representation from the selected GET response.
                         boolean metadataOnly = HEAD.equals(request.method()) ||
                                 response.status().code() == NOT_MODIFIED.code();
                         CharSequence coding = metadataOnly ? null :
@@ -187,18 +187,17 @@ public final class ContentEncodingHttpServiceFilter implements StreamingHttpServ
                         StreamingHttpPayloadHolder.transformResponse(response, headers, holder -> {
                             try {
                                 headers.remove(CONTENT_LENGTH);
-                                if (coding == null) {
-                                    return;
+                                if (coding != null) {
+                                    headers.add(CONTENT_ENCODING, coding);
                                 }
-                                headers.add(CONTENT_ENCODING, coding);
                             } catch (UnsupportedOperationException readOnly) {
-                                // A read-only response may already have the required Vary field.
                                 return;
                             }
-                            holder.transformPayloadAndTrailers(
-                                    bufPub -> encoder.streamingEncoder().serialize(bufPub,
-                                            ctx.executionContext().bufferAllocator()),
-                                    ContentEncodingHttpServiceFilter::trailersForCompressedResponse);
+                            if (coding != null) {
+                                holder.transformPayloadAndTrailers(bufPub -> encoder.streamingEncoder().serialize(
+                                                bufPub, ctx.executionContext().bufferAllocator()),
+                                        ContentEncodingHttpServiceFilter::trailersForCompressedResponse);
+                            }
                         });
                         return response;
                     }).shareContextOnSubscribe();

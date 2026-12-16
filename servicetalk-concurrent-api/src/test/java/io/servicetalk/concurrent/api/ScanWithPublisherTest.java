@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2021-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -32,6 +32,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
 
@@ -155,6 +156,99 @@ class ScanWithPublisherTest {
         assertThat(finalizations.get(), is(1));
     }
 
+    @Test
+    void scanWithLifetimeReentrantTerminalDemandFinalizesOnce() throws InterruptedException {
+        AtomicReference<PublisherSource.Subscriber<? super Integer>> upstream = new AtomicReference<>();
+        PublisherSource<Integer> source = subscriber -> {
+            upstream.set(subscriber);
+            subscriber.onSubscribe(new Subscription() {
+                @Override
+                public void request(long n) {
+                }
+
+                @Override
+                public void cancel() {
+                }
+            });
+        };
+        AtomicInteger finalizations = new AtomicInteger();
+        AtomicInteger items = new AtomicInteger();
+        AtomicInteger completions = new AtomicInteger();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        toSource(fromSource(source).scanWithLifetimeMapper(() -> new ScanLifetimeMapper<Integer, Integer>() {
+            @Override
+            public Integer mapOnNext(Integer next) {
+                return next;
+            }
+
+            @Override
+            public MappedTerminal<Integer> mapOnError(Throwable cause) {
+                return null;
+            }
+
+            @Override
+            public MappedTerminal<Integer> mapOnComplete() {
+                return new FixedMappedTerminal<>(2);
+            }
+
+            @Override
+            public void afterFinally() {
+                finalizations.incrementAndGet();
+            }
+        })).subscribe(new PublisherSource.Subscriber<Integer>() {
+            private Subscription subscription;
+
+            @Override
+            public void onSubscribe(Subscription subscription) {
+                this.subscription = subscription;
+                subscription.request(1);
+            }
+
+            @Override
+            public void onNext(Integer item) {
+                items.incrementAndGet();
+                if (item == 1) {
+                    upstream.get().onComplete();
+                    Thread request = new Thread(() -> subscription.request(1));
+                    request.setDaemon(true);
+                    request.start();
+                    try {
+                        request.join(1000);
+                        assertThat(request.isAlive(), is(false));
+                    } catch (InterruptedException e) {
+                        failure.set(e);
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            }
+
+            @Override
+            public void onError(Throwable cause) {
+                failure.set(cause);
+            }
+
+            @Override
+            public void onComplete() {
+                completions.incrementAndGet();
+            }
+        });
+        Thread emit = new Thread(() -> {
+            try {
+                upstream.get().onNext(1);
+            } catch (Throwable cause) {
+                failure.set(cause);
+            }
+        });
+        emit.setDaemon(true);
+        emit.start();
+        emit.join(1000);
+        assertThat(emit.isAlive(), is(false));
+        assertThat(failure.get(), is(nullValue()));
+        assertThat(items.get(), is(2));
+        assertThat(completions.get(), is(1));
+        assertThat(finalizations.get(), is(1));
+    }
+
     @ParameterizedTest(name = "{displayName} [{index}] {arguments}")
     @ValueSource(booleans = {true, false})
     void scanOnNextOnCompleteNoConcat(boolean withLifetime) {
@@ -240,7 +334,7 @@ class ScanWithPublisherTest {
     }
 
     @ParameterizedTest(name = "{displayName} [{index}] {arguments}")
-    @ValueSource(booleans = {/*true,*/ false})
+    @ValueSource(booleans = {true, false})
     void onCompleteConcatDelayedDemand(boolean withLifetime) {
         terminalConcatWithDemand(false, true, withLifetime);
     }
@@ -566,6 +660,96 @@ class ScanWithPublisherTest {
         if (withLifetime) {
             assertThat(finalizations.get(), is(1));
         }
+    }
+
+    @Test
+    void invalidDemandAfterPendingTerminalFinalizesOnce() {
+        AtomicInteger finalizations = new AtomicInteger();
+        PublisherSource.Processor<Integer, Integer> processor = newPublisherProcessor();
+        TestPublisherSubscriber<Integer> subscriber = new TestPublisherSubscriber<>();
+        toSource(fromSource(processor).scanWithLifetimeMapper(() -> new ScanLifetimeMapper<Integer, Integer>() {
+            @Override
+            public Integer mapOnNext(Integer next) {
+                return next;
+            }
+
+            @Override
+            public MappedTerminal<Integer> mapOnError(Throwable cause) {
+                return null;
+            }
+
+            @Override
+            public MappedTerminal<Integer> mapOnComplete() {
+                return new FixedMappedTerminal<>(2);
+            }
+
+            @Override
+            public void afterFinally() {
+                finalizations.incrementAndGet();
+            }
+        })).subscribe(subscriber);
+        Subscription subscription = subscriber.awaitSubscription();
+        subscription.request(1);
+        processor.onNext(1);
+        assertThat(subscriber.takeOnNext(), is(1));
+        processor.onComplete();
+        assertThat(subscriber.pollOnNext(10, MILLISECONDS), is(nullValue()));
+        subscription.request(0);
+        assertThat(subscriber.awaitOnError(), instanceOf(IllegalArgumentException.class));
+        assertThat(finalizations.get(), is(1));
+    }
+
+    @Test
+    void cancelWhileDeliveringPendingTerminalFinalizesOnce() {
+        AtomicInteger finalizations = new AtomicInteger();
+        AtomicReference<Subscription> subscription = new AtomicReference<>();
+        PublisherSource.Processor<Integer, Integer> processor = newPublisherProcessor();
+        TestPublisherSubscriber<Integer> subscriber = new TestPublisherSubscriber<>();
+        toSource(fromSource(processor).scanWithLifetimeMapper(() -> new ScanLifetimeMapper<Integer, Integer>() {
+            @Override
+            public Integer mapOnNext(Integer next) {
+                return next;
+            }
+
+            @Override
+            public MappedTerminal<Integer> mapOnError(Throwable cause) {
+                return null;
+            }
+
+            @Override
+            public MappedTerminal<Integer> mapOnComplete() {
+                return new MappedTerminal<Integer>() {
+                    @Override
+                    public Integer onNext() {
+                        subscription.get().cancel();
+                        return 2;
+                    }
+
+                    @Override
+                    public boolean onNextValid() {
+                        return true;
+                    }
+
+                    @Override
+                    public Throwable terminal() {
+                        return null;
+                    }
+                };
+            }
+
+            @Override
+            public void afterFinally() {
+                finalizations.incrementAndGet();
+            }
+        })).subscribe(subscriber);
+        Subscription downstream = subscriber.awaitSubscription();
+        subscription.set(downstream);
+        downstream.request(1);
+        processor.onNext(1);
+        assertThat(subscriber.takeOnNext(), is(1));
+        processor.onComplete();
+        downstream.request(1);
+        assertThat(finalizations.get(), is(1));
     }
 
     @ParameterizedTest(name = "{displayName} [{index}] {arguments}")

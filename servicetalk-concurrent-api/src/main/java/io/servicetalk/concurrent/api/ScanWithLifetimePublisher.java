@@ -1,5 +1,5 @@
 /*
- * Copyright © 2021 Apple Inc. and the ServiceTalk project authors
+ * Copyright © 2021-2026 Apple Inc. and the ServiceTalk project authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -67,6 +67,8 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
         private static final int STATE_BUSY = 1;
         private static final int STATE_FINALIZED = 2;
         private static final int STATE_FINALIZE_PENDING_FOR_SUBSCRIBER = 3;
+        private static final int STATE_BUSY_FROM_SUBSCRIPTION = 4;
+        private static final int STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION = 5;
 
         @SuppressWarnings("rawtypes")
         private static final AtomicIntegerFieldUpdater<ScanWithLifetimeSubscriber> stateUpdater =
@@ -91,13 +93,19 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
                     if (stateUpdater.compareAndSet(this, STATE_BUSY, STATE_FINALIZE_PENDING_FOR_SUBSCRIBER)) {
                         break;
                     }
+                } else if (prevState == STATE_BUSY_FROM_SUBSCRIPTION) {
+                    if (stateUpdater.compareAndSet(this, STATE_BUSY_FROM_SUBSCRIPTION,
+                            STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION)) {
+                        break;
+                    }
                 } else if (prevState == STATE_UNLOCKED) {
                     if (stateUpdater.compareAndSet(this, STATE_UNLOCKED, STATE_FINALIZED)) {
                         finalize0();
                         break;
                     }
                 } else {
-                    assert prevState == STATE_FINALIZED || prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIBER;
+                    assert prevState == STATE_FINALIZED || prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIBER ||
+                            prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION;
                     break;
                 }
             }
@@ -111,6 +119,9 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
                 if (prevState == STATE_BUSY || prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIBER) {
                     reentry = true;
                     break;
+                } else if (prevState == STATE_BUSY_FROM_SUBSCRIPTION ||
+                        prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION) {
+                    return;
                 } else if (prevState == STATE_FINALIZED) {
                     return;
                 } else if (stateUpdater.compareAndSet(this, STATE_UNLOCKED, STATE_BUSY)) {
@@ -125,7 +136,11 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
                 if (!reentry) {
                     for (;;) {
                         final int prevState = state;
-                        assert prevState != STATE_UNLOCKED && prevState != STATE_FINALIZED;
+                        assert prevState != STATE_UNLOCKED;
+                        if (prevState == STATE_FINALIZED || prevState == STATE_BUSY_FROM_SUBSCRIPTION ||
+                                prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION) {
+                            break;
+                        }
                         if (prevState == STATE_BUSY) {
                             if (stateUpdater.compareAndSet(this, STATE_BUSY, STATE_UNLOCKED)) {
                                 break;
@@ -148,6 +163,9 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
                 if (prevState == STATE_BUSY || prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIBER) {
                     reentry = true;
                     break;
+                } else if (prevState == STATE_BUSY_FROM_SUBSCRIPTION ||
+                        prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION) {
+                    return;
                 } else if (prevState == STATE_FINALIZED) {
                     return;
                 } else if (stateUpdater.compareAndSet(this, STATE_UNLOCKED, STATE_BUSY)) {
@@ -171,6 +189,9 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
                 if (prevState == STATE_BUSY || prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIBER) {
                     reentry = true;
                     break;
+                } else if (prevState == STATE_BUSY_FROM_SUBSCRIPTION ||
+                        prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION) {
+                    return;
                 } else if (prevState == STATE_FINALIZED) {
                     return;
                 } else if (stateUpdater.compareAndSet(this, STATE_UNLOCKED, STATE_BUSY)) {
@@ -190,23 +211,34 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
         protected void deliverAllTerminalFromSubscription(
                 final ScanMapper.MappedTerminal<? extends R> mappedTerminal,
                 final Subscriber<? super R> subscriber) {
-            if (shouldDeliverFromSubscription()) {
+            if (claimTerminalFromSubscription()) {
                 try {
                     super.deliverAllTerminalFromSubscription(mappedTerminal, subscriber);
                 } finally {
-                    // Done, transit to FINALIZED.
-                    // No need to CAS, we have exclusion, and any cancellations will hand-over finalization to us.
-                    state = STATE_FINALIZED;
-                    finalize0();
+                    for (;;) {
+                        final int prevState = state;
+                        assert prevState == STATE_BUSY_FROM_SUBSCRIPTION ||
+                                prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION;
+                        if (stateUpdater.compareAndSet(this, prevState, STATE_FINALIZED)) {
+                            finalize0();
+                            break;
+                        }
+                    }
                 }
             }
         }
 
-        private boolean shouldDeliverFromSubscription() {
-            // At this point the Subscriber has already delivered a terminal event, and there is no concurrency allowed
-            // on the Subscription thread, so we don't need to account for concurrency here. We also don't need to
-            // change the state value because we always transition to STATE_FINALIZED after this point.
-            return state != STATE_FINALIZED;
+        private boolean claimTerminalFromSubscription() {
+            for (;;) {
+                final int prevState = state;
+                if (prevState != STATE_BUSY && prevState != STATE_UNLOCKED) {
+                    // Cancellation or another terminal callback already owns finalization.
+                    return false;
+                }
+                if (stateUpdater.compareAndSet(this, prevState, STATE_BUSY_FROM_SUBSCRIPTION)) {
+                    return true;
+                }
+            }
         }
 
         private void releaseFromTerminal(final boolean reentry, final boolean completed) {
@@ -216,7 +248,15 @@ final class ScanWithLifetimePublisher<T, R> extends AbstractNoHandleSubscribePub
                 if (!reentry) {
                     for (;;) {
                         final int prevState = state;
-                        assert prevState != STATE_UNLOCKED && prevState != STATE_FINALIZED;
+                        assert prevState != STATE_UNLOCKED;
+                        if (prevState == STATE_FINALIZED) {
+                            // A concurrent request can deliver the pending terminal and finalize first.
+                            break;
+                        }
+                        if (prevState == STATE_BUSY_FROM_SUBSCRIPTION ||
+                                prevState == STATE_FINALIZE_PENDING_FOR_SUBSCRIPTION) {
+                            break;
+                        }
                         if (prevState == STATE_BUSY) {
                             if (stateUpdater.compareAndSet(this, STATE_BUSY, STATE_UNLOCKED)) {
                                 break;

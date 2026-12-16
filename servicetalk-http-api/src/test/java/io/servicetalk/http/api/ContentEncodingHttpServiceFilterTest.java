@@ -31,6 +31,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -69,7 +71,6 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -366,9 +367,9 @@ class ContentEncodingHttpServiceFilterTest extends AbstractHttpServiceFilterTest
         }
     }
 
-    @ParameterizedTest(name = "{displayName} [{index}] trailers={0}, repeat={1}")
+    @ParameterizedTest(name = "{displayName} [{index}] trailers={0}, rewrap={1}")
     @CsvSource({"false, false", "true, false", "true, true"})
-    void wrapperRefreshesCachedMessageBodyOnTransformation(boolean trailers, boolean repeat) throws Exception {
+    void wrapperRefreshesCachedMessageBodyOnTransformation(boolean trailers, boolean rewrap) throws Exception {
         StreamingHttpRequester requester = createFilter((factory, request) -> {
             StreamingHttpResponse response = factory.ok().payloadBody(
                     defer(() -> from(DEFAULT_ALLOCATOR.fromAscii("abc"))));
@@ -386,11 +387,13 @@ class ContentEncodingHttpServiceFilterTest extends AbstractHttpServiceFilterTest
                 if ("messageBody".equals(name)) {
                     return cached.get();
                 }
+                if (rewrap && "transformPayloadBody".equals(name)) {
+                    @SuppressWarnings("unchecked")
+                    UnaryOperator<Publisher<Buffer>> operator = invocation.getArgument(0);
+                    invocation.getArguments()[0] = (UnaryOperator<Publisher<Buffer>>) operator::apply;
+                }
                 Object result = delegatesTo(response).answer(invocation);
                 if (name.startsWith("transform")) {
-                    if (repeat) {
-                        delegatesTo(response).answer(invocation);
-                    }
                     cached.set(response.messageBody());
                 }
                 return result == response ? invocation.getMock() : result;
@@ -402,11 +405,17 @@ class ContentEncodingHttpServiceFilterTest extends AbstractHttpServiceFilterTest
         for (int i = 0; i < 2; ++i) {
             Buffer compressed = DEFAULT_ALLOCATOR.newBuffer();
             boolean sawTrailers = false;
+            boolean sawAnyTrailer = false;
             for (Object item : response.messageBody().toFuture().get()) {
-                assertThat(sawTrailers, is(false));
+                assertThat(sawAnyTrailer, is(false));
                 if (item instanceof HttpHeaders) {
-                    assertThat(((HttpHeaders) item).get("result"), is("ok"));
-                    sawTrailers = true;
+                    sawAnyTrailer = true;
+                    if (trailers) {
+                        assertThat(((HttpHeaders) item).get("result"), is("ok"));
+                        sawTrailers = true;
+                    } else {
+                        throw new AssertionError("unexpected trailers");
+                    }
                 } else {
                     compressed.writeBytes((Buffer) item);
                 }
@@ -430,7 +439,8 @@ class ContentEncodingHttpServiceFilterTest extends AbstractHttpServiceFilterTest
                     doReturn(from(DEFAULT_ALLOCATOR.fromAscii("xyz"))).when(wrapper).messageBody();
                     break;
                 case "headers":
-                    doReturn(factory.ok().addHeader(CONTENT_LENGTH, "3").headers()).when(wrapper).headers();
+                    HttpHeaders exposed = factory.ok().addHeader(CONTENT_LENGTH, "3").headers();
+                    doReturn(exposed).when(wrapper).headers();
                     break;
                 case "rewrap":
                     doAnswer(invocation -> {
@@ -449,8 +459,6 @@ class ContentEncodingHttpServiceFilterTest extends AbstractHttpServiceFilterTest
                     doAnswer(invocation -> {
                         UnaryOperator<Publisher<Buffer>> transform = invocation.getArgument(0);
                         deferred.add(() -> {
-                            Publisher<Buffer> original = response.payloadBody();
-                            assertSame(original, transform.apply(original));
                             response.transformPayloadBody(transform);
                         });
                         return wrapper;
@@ -466,11 +474,167 @@ class ContentEncodingHttpServiceFilterTest extends AbstractHttpServiceFilterTest
         if ("deferred".equals(variant)) {
             deferred.get(0).run();
         }
+        HttpResponse aggregated = response.toResponse().toFuture().get();
+        if ("rewrap".equals(variant)) {
+            assertThat(response.headers().get(CONTENT_ENCODING), is(gzipDefault().encodingName()));
+            assertNull(response.headers().get(CONTENT_LENGTH));
+            assertThat(gzipDefault().decoder().deserialize(aggregated.payloadBody(), DEFAULT_ALLOCATOR)
+                    .toString(US_ASCII), is("abc"));
+        } else {
+            assertNull(response.headers().get(CONTENT_ENCODING));
+            assertThat(response.headers().get(CONTENT_LENGTH), is("3"));
+            assertNull(aggregated.headers().get(CONTENT_ENCODING));
+            assertThat(aggregated.payloadBody().toString(US_ASCII), is("abc"));
+        }
+    }
+
+    @Test
+    void rewrappedResponseFooterPrecedesSanitizedTrailers() throws Exception {
+        TestPublisher<Buffer> payload = new TestPublisher<>();
+        AtomicReference<HttpHeaders> originalTrailers = new AtomicReference<>();
+        StreamingHttpRequester requester = createFilter((factory, request) -> {
+            StreamingHttpResponse response = factory.ok().payloadBody(payload)
+                    .transform(new StatelessTrailersTransformer<Buffer>() {
+                        @Override
+                        protected HttpHeaders payloadComplete(HttpHeaders trailers) {
+                            originalTrailers.set(trailers.add("content-digest", "old")
+                                    .add(ETAG, "\"v1\"").add("result", "ok"));
+                            return originalTrailers.get();
+                        }
+                    });
+            StreamingHttpResponse wrapper = mock(StreamingHttpResponse.class, delegatesTo(response));
+            doAnswer(invocation -> {
+                UnaryOperator<Publisher<Buffer>> transform = invocation.getArgument(0);
+                response.transformPayloadBody(transform::apply);
+                return wrapper;
+            }).when(wrapper).transformPayloadBody(any());
+            return Single.succeeded(wrapper);
+        }, new ContentEncodingHttpServiceFilter(singletonList(gzipDefault())));
+        StreamingHttpResponse response = requester.request(requester.get("/").addHeader(ACCEPT_ENCODING, "gzip"))
+                .toFuture().get();
+        assertThat(response.headers().get(CONTENT_ENCODING), is(gzipDefault().encodingName()));
+        TestPublisherSubscriber<Object> subscriber = new TestPublisherSubscriber<>();
+        toSource(response.messageBody()).subscribe(subscriber);
+        subscriber.awaitSubscription().request(1);
+        payload.onNext(DEFAULT_ALLOCATOR.fromAscii("abc"));
+        Buffer compressed = DEFAULT_ALLOCATOR.newBuffer().writeBytes((Buffer) subscriber.takeOnNext());
+        payload.onComplete();
+        subscriber.awaitSubscription().request(1);
+        compressed.writeBytes((Buffer) subscriber.takeOnNext());
+        subscriber.awaitSubscription().request(1);
+        HttpHeaders trailers = (HttpHeaders) subscriber.takeOnNext();
+        subscriber.awaitOnComplete();
+        assertThat(gzipDefault().decoder().deserialize(compressed, DEFAULT_ALLOCATOR).toString(US_ASCII), is("abc"));
+        assertNull(trailers.get("content-digest"));
+        assertThat(trailers.get(ETAG), is("W/\"v1\""));
+        assertThat(trailers.get("result"), is("ok"));
+        assertThat(originalTrailers.get().get("content-digest"), is("old"));
+        assertThat(originalTrailers.get().get(ETAG), is("\"v1\""));
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] trailers={0}")
+    @ValueSource(booleans = {false, true})
+    void independentResponsePreservesRepresentation(boolean withTrailers) throws Exception {
+        HttpHeaders headers = DefaultHttpHeadersFactory.INSTANCE.newHeaders().add(CONTENT_LENGTH, "3");
+        HttpHeaders originalTrailers = DefaultHttpHeadersFactory.INSTANCE.newTrailers();
+        if (withTrailers) {
+            originalTrailers.add("content-digest", "old").add(ETAG, "\"v1\"");
+        }
+        StreamingHttpResponse independent = independentResponse(headers,
+                from(DEFAULT_ALLOCATOR.fromAscii("abc")), from(originalTrailers));
+        StreamingHttpRequester requester = createFilter((factory, request) -> Single.succeeded(independent),
+                new ContentEncodingHttpServiceFilter(singletonList(gzipDefault())));
+        StreamingHttpResponse response = requester.request(requester.get("/").addHeader(ACCEPT_ENCODING, "gzip"))
+                .toFuture().get();
         assertNull(response.headers().get(CONTENT_ENCODING));
         assertThat(response.headers().get(CONTENT_LENGTH), is("3"));
-        HttpResponse aggregated = response.toResponse().toFuture().get();
-        assertNull(aggregated.headers().get(CONTENT_ENCODING));
-        assertThat(aggregated.payloadBody().toString(US_ASCII), is("abc"));
+        Buffer payload = DEFAULT_ALLOCATOR.newBuffer();
+        HttpHeaders deliveredTrailers = null;
+        for (Object item : response.messageBody().toFuture().get()) {
+            if (item instanceof Buffer) {
+                assertNull(deliveredTrailers);
+                payload.writeBytes((Buffer) item);
+            } else {
+                deliveredTrailers = (HttpHeaders) item;
+            }
+        }
+        assertThat(payload.toString(US_ASCII), is("abc"));
+        assertNotNull(deliveredTrailers);
+        assertThat(deliveredTrailers.get("content-digest"), is(withTrailers ? "old" : null));
+        assertThat(deliveredTrailers.get(ETAG), is(withTrailers ? "\"v1\"" : null));
+        if (withTrailers) {
+            assertThat(originalTrailers.get("content-digest"), is("old"));
+            assertThat(originalTrailers.get(ETAG), is("\"v1\""));
+        }
+    }
+
+    @ParameterizedTest(name = "{displayName} [{index}] outerHeaders={0}")
+    @ValueSource(booleans = {false, true})
+    void wrapperWithOwnHeadersPreservesRepresentation(boolean outerHeaders) throws Exception {
+        StreamingHttpRequester requester = createFilter((factory, request) -> {
+            StreamingHttpResponse inner = factory.ok().addHeader(CONTENT_LENGTH, "3")
+                    .payloadBody(from(DEFAULT_ALLOCATOR.fromAscii("abc")));
+            HttpHeaders headers = DefaultHttpHeadersFactory.INSTANCE.newHeaders().add(CONTENT_LENGTH, "3");
+            StreamingHttpResponse wrapper = (StreamingHttpResponse) Proxy.newProxyInstance(
+                    StreamingHttpResponse.class.getClassLoader(), new Class<?>[]{StreamingHttpResponse.class},
+                    (proxy, method, args) -> {
+                        if ("headers".equals(method.getName())) {
+                            return headers;
+                        }
+                        if (outerHeaders && "toResponse".equals(method.getName())) {
+                            return StreamingHttpResponses.newTransportResponse(inner.status(), inner.version(),
+                                    headers, DEFAULT_ALLOCATOR, inner.messageBody(), false,
+                                    DefaultHttpHeadersFactory.INSTANCE,
+                                    StreamingHttpPayloadHolder.NO_AGGREGATED_PAYLOAD_LIMIT).toResponse();
+                        }
+                        try {
+                            Object result = method.invoke(inner, args);
+                            return result == inner ? proxy : result;
+                        } catch (InvocationTargetException e) {
+                            throw e.getCause();
+                        }
+                    });
+            return Single.succeeded(wrapper);
+        }, new ContentEncodingHttpServiceFilter(singletonList(gzipDefault())));
+        HttpResponse response = requester.request(requester.get("/").addHeader(ACCEPT_ENCODING, "gzip"))
+                .flatMap(StreamingHttpResponse::toResponse).toFuture().get();
+        assertNull(response.headers().get(CONTENT_ENCODING));
+        assertThat(response.headers().get(CONTENT_LENGTH), is("3"));
+        assertThat(response.payloadBody().toString(US_ASCII), is("abc"));
+    }
+
+    private static StreamingHttpResponse independentResponse(HttpHeaders headers, Publisher<Buffer> originalPayload,
+                                                             Publisher<HttpHeaders> originalTrailers) {
+        AtomicReference<Publisher<Buffer>> payload = new AtomicReference<>(originalPayload);
+        AtomicReference<Publisher<HttpHeaders>> trailers = new AtomicReference<>(originalTrailers);
+        return (StreamingHttpResponse) Proxy.newProxyInstance(StreamingHttpResponse.class.getClassLoader(),
+                new Class<?>[]{StreamingHttpResponse.class}, (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "status":
+                            return HttpResponseStatus.OK;
+                        case "headers":
+                            return headers;
+                        case "messageBody":
+                            return payload.get().cast(Object.class).concat(trailers.get());
+                        case "payloadBody":
+                            return payload.get();
+                        case "transformPayloadBody":
+                            @SuppressWarnings("unchecked")
+                            UnaryOperator<Publisher<Buffer>> operator = (UnaryOperator<Publisher<Buffer>>) args[0];
+                            payload.set(operator.apply(payload.get()));
+                            return proxy;
+                        case "transform":
+                            @SuppressWarnings("unchecked")
+                            TrailersTransformer<Object, Buffer> transformer =
+                                    (TrailersTransformer<Object, Buffer>) args[0];
+                            Object state = transformer.newState();
+                            payload.set(payload.get().map(buffer -> transformer.accept(state, buffer)));
+                            trailers.set(trailers.get().map(t -> transformer.payloadComplete(state, t)));
+                            return proxy;
+                        default:
+                            throw new UnsupportedOperationException(method.getName());
+                    }
+                });
     }
 
     @ParameterizedTest(name = "{displayName} [{index}] {0}, {1}")

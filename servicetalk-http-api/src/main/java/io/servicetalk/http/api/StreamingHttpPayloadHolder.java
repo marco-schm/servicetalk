@@ -42,6 +42,7 @@ import static io.servicetalk.concurrent.api.Publisher.defer;
 import static io.servicetalk.concurrent.api.Publisher.empty;
 import static io.servicetalk.concurrent.api.Publisher.from;
 import static io.servicetalk.concurrent.api.SourceAdapters.fromSource;
+import static io.servicetalk.concurrent.api.SourceAdapters.toSource;
 import static io.servicetalk.http.api.HttpDataSourceTransformations.aggregatePayloadAndTrailers;
 import static io.servicetalk.http.api.HttpDataSourceTransformations.eagerForFirstSubscribe;
 import static java.util.Objects.requireNonNull;
@@ -130,6 +131,14 @@ final class StreamingHttpPayloadHolder implements PayloadInfo {
         transformPayloadBody(bufPub -> serializer.serialize(headers, transformer.apply(bufPub), allocator));
     }
 
+    void transformPayloadBody(UnaryOperator<Publisher<Buffer>> transformer) {
+        if (transformer instanceof DelegatedTransform) {
+            ((DelegatedTransform) transformer).accept(this);
+        } else {
+            transformPayloadAndTrailers(transformer, null);
+        }
+    }
+
     static void transformResponse(StreamingHttpResponse response, HttpHeaders headers,
                                   Consumer<StreamingHttpPayloadHolder> transform) {
         if (response instanceof DefaultStreamingHttpResponse) {
@@ -185,23 +194,58 @@ final class StreamingHttpPayloadHolder implements PayloadInfo {
 
         @Override
         public Publisher<Buffer> apply(Publisher<Buffer> body) {
-            // The payload operator alone cannot guarantee that the encoder's footer precedes trailers.
-            return body;
+            // The marker survives wrappers that delegate through op::apply.
+            return new DelegatedResponsePayloadPublisher(body, this);
         }
     }
 
-    @FunctionalInterface
-    interface RequestEncoder extends UnaryOperator<Publisher<Buffer>> {
+    private static final class DelegatedResponsePayloadPublisher extends Publisher<Buffer> {
+        private final Publisher<Buffer> payload;
+        private final DelegatedTransform transform;
+
+        DelegatedResponsePayloadPublisher(Publisher<Buffer> payload, DelegatedTransform transform) {
+            this.payload = payload;
+            this.transform = transform;
+        }
+
+        void accept(StreamingHttpPayloadHolder holder) {
+            transform.accept(holder);
+        }
+
+        @Override
+        protected void handleSubscribe(Subscriber<? super Buffer> subscriber) {
+            toSource(payload).subscribe(subscriber);
+        }
     }
 
-    void transformPayloadBody(UnaryOperator<Publisher<Buffer>> transformer) {
-        if (transformer instanceof DelegatedTransform) {
-            ((DelegatedTransform) transformer).accept(this);
-        } else if (transformer instanceof RequestEncoder) {
-            transformPayloadAndTrailers(transformer, (trailers, factory) -> trailers);
-        } else {
-            transformPayloadAndTrailers(transformer, null);
+    // Mark the returned publisher because request wrappers may delegate with op::apply and erase operator types.
+    static Publisher<Buffer> orderedEncodedPayload(Publisher<Buffer> payload) {
+        return new OrderedEncodedPayloadPublisher(payload);
+    }
+
+    private static final class OrderedEncodedPayloadPublisher extends Publisher<Buffer> {
+        private final Publisher<Buffer> payload;
+
+        OrderedEncodedPayloadPublisher(Publisher<Buffer> payload) {
+            this.payload = requireNonNull(payload);
         }
+
+        @Override
+        protected void handleSubscribe(Subscriber<? super Buffer> subscriber) {
+            toSource(payload).subscribe(subscriber);
+        }
+    }
+
+    private static Publisher<?> orderedPayloadAndTrailers(Publisher<?> body,
+            UnaryOperator<Publisher<Buffer>> transformer, UnaryOperator<HttpHeaders> trailersTransformer) {
+        return eagerForFirstSubscribe(() -> {
+            final Processor<HttpHeaders, HttpHeaders> trailersProcessor = newSingleProcessor();
+            Publisher<Buffer> payload = transformer.apply(body.liftSync(
+                    new PreserveTrailersBufferOperator(trailersProcessor)));
+            Single<HttpHeaders> trailers = fromSource(trailersProcessor);
+            return payload.cast(Object.class).concat(trailers.flatMapPublisher(t ->
+                    t == null ? empty() : from(trailersTransformer.apply(t))));
+        });
     }
 
     void transformPayloadAndTrailers(
@@ -209,24 +253,45 @@ final class StreamingHttpPayloadHolder implements PayloadInfo {
             @Nullable BiFunction<HttpHeaders, HttpHeadersFactory, HttpHeaders> orderedTrailersTransformer) {
         if (payloadInfo.mayHaveTrailers()) {
             assert messageBody != null;
+            final boolean wasEmpty = payloadInfo.isEmpty();
             payloadInfo.setEmpty(false);    // transformer may add payload content
             final Publisher<?> oldMessageBody = messageBody;
             // Apply the transformer now rather than on subscribe: it may serialize, which can update headers that
             // are sent or checked before the body is subscribed.
-            messageBody = eagerForFirstSubscribe(() -> {
-                final Processor<HttpHeaders, HttpHeaders> trailersProcessor = newSingleProcessor();
-                Publisher<Buffer> payload = transformer.apply(oldMessageBody.liftSync(
-                        new PreserveTrailersBufferOperator(trailersProcessor)));
-                Single<HttpHeaders> trailers = fromSource(trailersProcessor);
-                if (orderedTrailersTransformer == null) {
-                    return merge(payload, trailers);
+            if (orderedTrailersTransformer == null) {
+                final boolean[] delegated = {false};
+                Publisher<?> newMessageBody = eagerForFirstSubscribe(() -> {
+                    final Processor<HttpHeaders, HttpHeaders> trailersProcessor = newSingleProcessor();
+                    Publisher<Buffer> payload = transformer.apply(oldMessageBody.liftSync(
+                            new PreserveTrailersBufferOperator(trailersProcessor)));
+                    if (payload instanceof DelegatedResponsePayloadPublisher) {
+                        delegated[0] = true;
+                        ((DelegatedResponsePayloadPublisher) payload).accept(this);
+                        return empty();
+                    }
+                    if (payload instanceof OrderedEncodedPayloadPublisher) {
+                        // Keep the encoder's footer ahead of trailers even when a wrapper rewraps the operator.
+                        return payload.cast(Object.class).concat(fromSource(trailersProcessor).flatMapPublisher(t ->
+                                t == null ? empty() : from(t)));
+                    }
+                    return merge(payload, fromSource(trailersProcessor));
+                });
+                if (!delegated[0]) {
+                    messageBody = newMessageBody;
+                } else if (messageBody == oldMessageBody) {
+                    payloadInfo.setEmpty(wasEmpty);
                 }
+            } else {
                 // An encoder may emit a footer on completion, after the source supplied trailers.
-                return payload.cast(Object.class).concat(trailers.flatMapPublisher(t ->
-                        t == null ? empty() : from(orderedTrailersTransformer.apply(t, headersFactory))));
-            });
+                messageBody = orderedPayloadAndTrailers(oldMessageBody, transformer,
+                        trailers -> orderedTrailersTransformer.apply(trailers, headersFactory));
+            }
         } else {
             final Publisher<Buffer> transformedPayloadBody = transformer.apply(payloadBody());
+            if (transformedPayloadBody instanceof DelegatedResponsePayloadPublisher) {
+                ((DelegatedResponsePayloadPublisher) transformedPayloadBody).accept(this);
+                return;
+            }
             messageBody = requireNonNull(transformedPayloadBody);
             payloadInfo.setEmpty(transformedPayloadBody == EMPTY).setGenericTypeBuffer(true);
         }
